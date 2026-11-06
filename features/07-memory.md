@@ -77,5 +77,6 @@
 | 7.7.1 | ONNX 嵌入后端 | `src/memory/embedding_backend.py` | onnxruntime + tokenizers 加载 onnx/model.onnx；mean pooling + L2 归一化；启动导入 5.42s→0.12s | 单测完成 | P1 |
 | 7.7.2 | 双后端共用 | `src/memory/vector_store_milvus.py`、`vector_store_pg.py` | Milvus 与 PG 共用同一嵌入实现，编码契约统一为 list[str]→list[list[float]] | 单测完成 | P1 |
 | 7.7.3 | 数值一致性验证 | `spec/46` §3 | 与 SentenceTransformer 输出余弦 1.000000，最大绝对差 1.71e-07 | 单测完成 | P1 |
+| 7.7.4 | 编码分块与串行（防内存爆） | `src/memory/embedding_backend.py`、`vector_store_milvus.py` | 一次前向最多 32 条，进程内前向串行；Milvus 写入按块经 `_run_sync` 编码，取消时等当前块退出、不再起后续块、写锁不提前释放。修 2026-11-06 后端 40GB、整机卡死两次（表结构同步向量索引 30 秒超时后整批编码线程照跑并叠加）；真实模型 1,526 条：整批 3GB 内跑不完 → 分块峰值 0.8GB、7.3 秒，取消 0.6 秒返回、无残留线程；后端重启后生效 | 单测完成 | P1 |
 
 ---

@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 from collections.abc import Callable, Generator
+from functools import partial
 from typing import Any
 
 from src.config import get_settings
@@ -39,6 +40,8 @@ _FILTERED_CANDIDATE_LIMIT = 1_000
 # 实测 nprobe=16 时表级召回为 0，上游 schema_manager 据此「回退到全部表」，
 # 把整库塞进每个分析单元的 Prompt。若将来改回 IVF_*，必须先确认 nprobe 覆盖到目标类别的簇。
 _RPC_TIMEOUT_SECONDS = 10.0
+# 写入时缺失向量每块编码的条数（与 embedding_backend.ENCODE_BATCH_SIZE 一致）：块之间可响应取消。
+_EMBED_CHUNK_SIZE = 32
 _ITERATION_TIMEOUT_SECONDS = 30.0
 # load 失败后的熔断窗口：集合不可用时让后续请求快速失败，而不是各等一次完整加载超时。
 _LOAD_FAILURE_COOLDOWN_SECONDS = 60.0
@@ -293,7 +296,7 @@ class MilvusVectorStore(VectorStore):
         vectors = await asyncio.to_thread(encode, [text])
         return vectors[0]
 
-    # 批量编码条目向量：逐条调用模型会让 1386 条的刷新把 30 秒预算吃满。
+    # 批量编码条目向量：按块经 _run_sync 编码，取消时等当前块线程退出、不再起后续块，写锁不会提前释放。
     # Args: self - 实例；entries - 待写入条目。
     # Returns: 与 entries 一一对应的向量列表，已带 embedding 的条目原样复用。
     async def _embed_entries(self, entries: list[VectorEntry]) -> list[list[float]]:
@@ -302,9 +305,15 @@ class MilvusVectorStore(VectorStore):
             return [entry.embedding for entry in entries]
         encode = await self._get_embed_fn()
         started = time.monotonic()
-        # 一次前向编码整批，避免逐条调用把刷新预算吃满。
-        batch = await asyncio.to_thread(encode, pending)
-        logger.info("向量批量编码完成", count=len(pending),
+        batch: list[list[float]] = []
+        try:
+            for start in range(0, len(pending), _EMBED_CHUNK_SIZE):
+                batch.extend(await self._run_sync(partial(encode, pending[start:start + _EMBED_CHUNK_SIZE])))
+        except asyncio.CancelledError:
+            logger.warning("向量批量编码被取消，当前块已结束、余下不再编码", done=len(batch), count=len(pending),
+                           elapsed_ms=round((time.monotonic() - started) * 1000))
+            raise
+        logger.info("向量批量编码完成", count=len(pending), chunks=-(-len(pending) // _EMBED_CHUNK_SIZE),
                     elapsed_ms=round((time.monotonic() - started) * 1000))
         result: list[list[float]] = []
         cursor = 0

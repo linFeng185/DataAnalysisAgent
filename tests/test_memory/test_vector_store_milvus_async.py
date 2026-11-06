@@ -221,3 +221,82 @@ class TestMilvusAsyncBoundary:
         assert cleaned.is_set()
         assert store.published is snapshot
         assert store.row["status"] == "succeeded"
+
+
+class TestMilvusChunkedEmbedding:
+    """覆盖 7.7.4：写入时缺失向量按块编码；取消（如表结构同步 30 秒索引期限）时等当前块的线程退出、不再起后续块，
+    写锁不提前释放（2026-11-06 后端 40GB：超时只取消等待，整批编码线程照跑，下一个数据源又起一份整批编码）。"""
+
+    # 验证大批写入按块编码、已有向量原样复用、写入顺序与条目一致。
+    # Args: self - 实例；monkeypatch - 补丁工具。
+    # Returns: 无返回值。
+    async def test_upsert_embeds_missing_vectors_in_bounded_chunks(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """70 条（前 2 条已有向量）：68 条缺失按 32 条一块编码 3 次，写入的向量与条目一一对应。"""
+        from src.memory import vector_store_milvus
+
+        # Arrange
+        calls: list[int] = []
+
+        # 按文本序号返回可辨认的向量。
+        # Args: texts - 一块文本。
+        # Returns: 向量列表。
+        def encode(texts: list[str]) -> list[list[float]]:
+            calls.append(len(texts))
+            return [[float(text[1:])] for text in texts]
+
+        collection = MagicMock()
+        collection.query.return_value = []
+        store = MilvusVectorStore()
+        monkeypatch.setattr(store, "_get_embed_fn", AsyncMock(return_value=encode))
+        monkeypatch.setattr(store, "_get_collection", lambda: collection)
+        entries = [VectorEntry(f"id{i}", f"t{i}", embedding=[-1.0] if i < 2 else None) for i in range(70)]
+
+        # Act
+        written = await store.upsert(entries)
+
+        # Assert
+        assert vector_store_milvus._EMBED_CHUNK_SIZE == 32
+        assert written == 70
+        assert calls == [32, 32, 4]
+        embeddings = collection.insert.call_args.args[0][1]
+        assert embeddings == [[-1.0], [-1.0], *[[float(i)] for i in range(2, 70)]]
+
+    # 验证编码中途取消时，写锁持有到当前块线程退出，之后不再编码后续块、不写入。
+    # Args: self - 实例；monkeypatch - 补丁工具。
+    # Returns: 无返回值。
+    async def test_cancelled_upsert_waits_current_chunk_and_stops(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """取消后当前块仍在跑：写锁仍被持有、任务未结束；块结束后任务以取消结束，只编码了 1 块。"""
+        # Arrange
+        entered = threading.Event()
+        released = threading.Event()
+        calls: list[int] = []
+
+        # 第一块停在这里，模拟正在跑的前向。
+        # Args: texts - 一块文本。
+        # Returns: 向量列表。
+        def encode(texts: list[str]) -> list[list[float]]:
+            calls.append(len(texts))
+            entered.set()
+            released.wait(1)
+            return [[0.1] for _ in texts]
+
+        collection = MagicMock()
+        store = MilvusVectorStore()
+        monkeypatch.setattr(store, "_get_embed_fn", AsyncMock(return_value=encode))
+        monkeypatch.setattr(store, "_get_collection", lambda: collection)
+        task = asyncio.create_task(store.upsert([VectorEntry(f"id{i}", f"t{i}") for i in range(40)]))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            # Act
+            task.cancel()
+            await asyncio.sleep(0.05)
+            # Assert
+            assert store._write_lock.locked()
+            assert not task.done()
+        finally:
+            released.set()
+            results = await asyncio.gather(task, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert calls == [32]
+        assert not store._write_lock.locked()
+        collection.insert.assert_not_called()

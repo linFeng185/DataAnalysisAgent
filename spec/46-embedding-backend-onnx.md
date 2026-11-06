@@ -71,12 +71,14 @@ load_embed_fn(model_path) -> Callable[[list[str]], list[list[float]]]
 
 | 测试文件 | 覆盖内容 |
 |----------|----------|
-| `tests/test_memory/test_embedding_backend.py` | 池化忽略 padding 位；输出 L2 归一化；padding 长度不影响结果；全零 mask 不除零；输出形状与 dtype 契约；模型文件解析成功路径与两类缺失路径的报错 |
-| `tests/test_memory/test_vector_store_milvus.py` | 单条编码走批量接口且只调用一次；upsert 缺失向量合并为一次 encode |
+| `tests/test_memory/test_embedding_backend.py` | 池化忽略 padding 位；输出 L2 归一化；padding 长度不影响结果；全零 mask 不除零；输出形状与 dtype 契约；模型文件解析成功路径与两类缺失路径的报错；大批文本按 `ENCODE_BATCH_SIZE`（32）分块前向且顺序不变；多线程同时编码时前向串行；空输入不前向 |
+| `tests/test_memory/test_vector_store_milvus.py` | 单条编码走批量接口且只调用一次；upsert 缺失向量合并成块编码（不逐条调用） |
 | `tests/test_memory/test_vector_store_pg.py` | 模型初始化和 CPU 推理均离开事件循环 |
-| `tests/test_memory/test_vector_store_milvus_async.py` | 嵌入后端导入发生在工作线程，且并发首次请求只初始化一次 |
+| `tests/test_memory/test_vector_store_milvus_async.py` | 嵌入后端导入发生在工作线程，且并发首次请求只初始化一次；upsert 缺失向量按 32 条一块编码、已有向量原样复用；编码中途取消时等当前块线程退出、不再起后续块，写锁不提前释放 |
 
 测试替身由 `SentenceTransformer` 改为 `embedding_backend.load_embed_fn`，断言意图（批量、离线程）保持不变。
+
+2026-11-06 修订（7.7.4）：编码按 32 条一块前向、进程内前向串行；写入时按块经 `_run_sync` 编码。原因：表结构同步的向量索引有 30 秒期限，超时只取消等待，整批（约 1,400 条）编码线程照跑并释放写锁，下一个数据源又起一份整批编码，叠加到后端私有提交 40GB。实测 1,526 条：整批前向单个缓冲区 870MB，3GB 上限内跑不完；分块后峰值 0.8GB、7.3 秒，取消 0.6 秒内返回且无残留编码线程。
 
 ## 7. 回退
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,6 +17,11 @@ logger = get_logger(__name__)
 MAX_SEQ_LENGTH = 256
 # 默认模型目录名，与 sentence-transformers 的仓库名一致。
 DEFAULT_MODEL_DIR = "all-MiniLM-L6-v2"
+# 一次前向最多编码的条数：注意力张量按「条数 × 本批最长序列²」增长，ONNX 内存池按峰值保留不归还。
+# 2026-11-06 实测 1,526 条表结构条目：整批前向单个缓冲区 870MB、3GB 上限内跑不完；32 条一块峰值 0.8GB、7.0 秒。
+ENCODE_BATCH_SIZE = 32
+# 进程内前向串行：并发前向各占一份内存池峰值，叠加起来会吃满内存（2026-11-06 后端 40GB）。
+_FORWARD_LOCK = threading.Lock()
 
 
 # 方法作用：解析模型目录中的 ONNX 图与分词器文件路径。
@@ -94,13 +101,10 @@ def load_embed_fn(model_path: str = "") -> Callable[[list[str]], list[list[float
         max_seq_length=MAX_SEQ_LENGTH,
     )
 
-    # 方法作用：把文本列表编码为归一化向量列表。
-    # Args: texts - 待编码文本列表。
-    # Returns: 与输入等长的向量列表；空输入返回空列表。
-    def encode(texts: list[str]) -> list[list[float]]:
-        if not texts:
-            logger.debug("ONNX 编码跳过空批次")
-            return []
+    # 方法作用：编码一块文本（补齐只到本块最长），前向在进程内串行。
+    # Args: texts - 一块文本（不超过 ENCODE_BATCH_SIZE 条）。
+    # Returns: 与输入等长的向量列表。
+    def encode_chunk(texts: list[str]) -> list[list[float]]:
         encodings = tokenizer.encode_batch(list(texts))
         feed: dict[str, Any] = {
             "input_ids": np.array([item.ids for item in encodings], dtype=np.int64),
@@ -109,9 +113,26 @@ def load_embed_fn(model_path: str = "") -> Callable[[list[str]], list[list[float
         }
         # 不同导出版本的输入集不同，按实际图输入裁剪，避免喂入多余张量。
         feed = {key: value for key, value in feed.items() if key in input_names}
-        hidden_state = session.run(None, feed)[0]
+        waited = time.monotonic()
+        with _FORWARD_LOCK:
+            lock_wait_ms = round((time.monotonic() - waited) * 1000)
+            hidden_state = session.run(None, feed)[0]
         vectors = mean_pool_normalize(hidden_state, feed["attention_mask"])
-        logger.debug("ONNX 编码完成", count=len(texts), dim=int(vectors.shape[1]))
+        logger.debug("ONNX 编码块完成", count=len(texts), seq=int(feed["attention_mask"].shape[1]),
+                     lock_wait_ms=lock_wait_ms)
         return [vector.tolist() for vector in vectors]
+
+    # 方法作用：把文本列表编码为归一化向量列表（按 ENCODE_BATCH_SIZE 分块前向，峰值内存只随块大小增长）。
+    # Args: texts - 待编码文本列表。
+    # Returns: 与输入等长的向量列表；空输入返回空列表。
+    def encode(texts: list[str]) -> list[list[float]]:
+        if not texts:
+            logger.debug("ONNX 编码跳过空批次")
+            return []
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), ENCODE_BATCH_SIZE):
+            vectors.extend(encode_chunk(texts[start:start + ENCODE_BATCH_SIZE]))
+        logger.debug("ONNX 编码完成", count=len(texts), dim=len(vectors[0]))
+        return vectors
 
     return encode
