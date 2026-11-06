@@ -72,6 +72,8 @@ DEFAULT_PROBE_LIMIT = 50
 
 # 结果与文本硬上限：单值、画像文本、探查结果总字符。
 VALUE_MAX_CHARS = 200
+# 渲染级单值上限：画像文本面向模型阅读，超长枚举值截断展示（采集端上限更宽）。
+RENDER_VALUE_MAX_CHARS = 40
 TOP_VALUES_LIMIT = 8
 PROFILE_TEXT_MAX_CHARS = 6_000
 PROBE_RESULT_MAX_CHARS = 6_000
@@ -432,7 +434,8 @@ def _summarize_column(name: str, values: list[Any], scope: str) -> ColumnProfile
     top_value_masked = False
     for index, (value, count) in enumerate(top_items):
         masked, was_masked = _mask_output_value(name, _safe_cell(value))
-        top_values.append({"value": masked, "count": count})
+        # 逐值携带脱敏标记：渲染按值列表展示时，任一打码值都必须单独警示。
+        top_values.append({"value": masked, "count": count, "masked": was_masked})
         if index == 0:
             top_value_masked = was_masked
     row_count = len(values)
@@ -628,39 +631,65 @@ def _table_scope_text(table: TableProfile) -> str:
     return f"样本 {table.sampled_rows} 行，非全量（不保证代表总体）"
 
 
-# 方法作用：渲染单列结论文案，按表级范围选择完整或样本措辞。
+# 方法作用：渲染列的 TOP 取值列表（含频次），供"实体名精确值匹配"使用。
+# Args: column - 列画像。
+# Returns: 形如"；取值：A、B×2（共 30 个值，仅列 TOP 8）"的片段；无值时返回空串。
+def _top_values_text(column: ColumnProfile) -> str:
+    if not column.top_values:
+        return ""
+    parts: list[str] = []
+    for item in column.top_values:
+        value = str(item.get("value"))
+        if len(value) > RENDER_VALUE_MAX_CHARS:
+            value = value[:RENDER_VALUE_MAX_CHARS] + "…"
+        count = int(item.get("count") or 0)
+        parts.append(f"{value}×{count}" if count > 1 else value)
+    tail = ""
+    if column.distinct_count > len(column.top_values):
+        tail = f"（共 {column.distinct_count} 个值，仅列 TOP {len(column.top_values)}）"
+    return "；取值：" + "、".join(parts) + tail
+
+
+# 方法作用：渲染单列结论文案，按表级范围选择完整或样本措辞，并附 TOP 取值列表。
 # Args: column - 列画像；table_scope - 所属表的统计范围。
-# Returns: 列结论文案；示例值被脱敏时明确标注不能作为精确过滤原值。
+# Returns: 列结论文案；含脱敏值时明确标注不能作为精确过滤原值。
 def _column_scope_text(column: ColumnProfile, table_scope: str) -> str:
-    # 脱敏示例只是展示形态，必须标注，防止模型把它当作可精确过滤的原值。
-    masked_note = "（已脱敏展示，不可作为精确过滤原值）" if column.top_value_masked else ""
+    # 取值列表是"实体名精确匹配"的取值来源：唯一列同样必须渲染具体值
+    # （修复：此前只渲染最高频 1 个值，唯一列不渲染任何值）。
     if table_scope != SCOPE_COMPLETE:
         if column.uniqueness == UNIQUENESS_DUPLICATE:
-            return (
+            base = (
                 f"样本内 {column.distinct_count} 个值，最高重复 ×{column.top_frequency}"
                 "——样本内已有重复，单列不唯一"
             )
-        return (
-            f"样本内 {column.distinct_count} 个值未见重复——样本非全量，唯一性未知，"
-            "不得当作全表唯一键"
-        )
-    if column.constant:
-        return (
-            f"完全重复的常量列（{column.top_frequency} 行同值 {column.top_value}{masked_note}）"
+        else:
+            base = (
+                f"样本内 {column.distinct_count} 个值未见重复——样本非全量，唯一性未知，"
+                "不得当作全表唯一键"
+            )
+    elif column.constant:
+        base = (
+            f"完全重复的常量列（{column.top_frequency} 行同值 {column.top_value}）"
             "——不能作为区分键"
         )
-    if column.uniqueness == UNIQUENESS_UNIQUE:
-        return f"完整数据 {column.distinct_count} 个值，无重复，唯一"
-    if column.uniqueness == UNIQUENESS_DUPLICATE:
-        return (
+    elif column.uniqueness == UNIQUENESS_UNIQUE:
+        base = f"完整数据 {column.distinct_count} 个值，无重复，唯一"
+    elif column.uniqueness == UNIQUENESS_DUPLICATE:
+        base = (
             f"完整数据 {column.distinct_count} 个值，最高重复 ×{column.top_frequency}"
-            f"（如 {column.top_value}{masked_note}）——单列不唯一，需与区分键组合"
+            f"（如 {column.top_value}）——单列不唯一，需与区分键组合"
         )
-    rows = column.null_count + column.non_null_count
-    return (
-        f"完整数据 {rows} 行中 {column.null_count} 行为 NULL，"
-        f"非空 {column.distinct_count} 个值未见重复——含 NULL 不能作为唯一键"
-    )
+    else:
+        rows = column.null_count + column.non_null_count
+        base = (
+            f"完整数据 {rows} 行中 {column.null_count} 行为 NULL，"
+            f"非空 {column.distinct_count} 个值未见重复——含 NULL 不能作为唯一键"
+        )
+    text = base + _top_values_text(column)
+    # 脱敏值只是展示形态，必须警示，防止模型把它当作可精确过滤的原值。
+    if column.top_value_masked or any(bool(item.get("masked")) for item in column.top_values):
+        text += "（已脱敏展示，不可作为精确过滤原值）"
+    return text
 
 
 # 方法作用：把画像快照渲染成紧凑证据文本。

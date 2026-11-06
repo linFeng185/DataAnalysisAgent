@@ -47,6 +47,10 @@ _DEFAULT_SETTINGS = {
     "cache_entries": 128,
 }
 
+# 偶发降级（模型失败/超时/输出非法）的缓存窗口：既避免同一故障期内的请求
+# 反复撞慢模型，又能在上游恢复后一分钟内自动重试；配置性回退（禁用/无模型）
+# 与模型成功判断仍按 cache_ttl 缓存。
+_DEGRADED_CACHE_TTL = 60.0
 # 进程内键列缓存：key -> (过期单调时间, 结果副本)。
 _CACHE: dict[tuple, tuple[float, dict[str, dict[str, list[str]]]]] = {}
 _CACHE_LOCK = threading.Lock()
@@ -601,6 +605,7 @@ async def detect_schema_keys(context: Any) -> dict[str, dict[str, list[str]]]:
         return cached
     fallback = fallback_key_hints(tables)
     result = fallback
+    degraded = False
     llm_available = False
     if settings["enabled"]:
         llm_available = _is_task_llm_available(SCHEMA_KEY_TASK)
@@ -611,11 +616,13 @@ async def detect_schema_keys(context: Any) -> dict[str, dict[str, list[str]]]:
             model_hints = normalize_model_hints(output, tables)
             result = _merge_hints(fallback, model_hints) if model_hints else fallback
             if not model_hints:
+                degraded = True
                 logger.info("键列判断输出非法，已回退确定性规则", table_count=len(tables))
         except asyncio.CancelledError:
             # 取消不降级：向上传播，让上游按取消语义收尾。
             raise
         except Exception as exc:
+            degraded = True
             logger.warning(
                 "键列判断降级为确定性规则",
                 reason=type(exc).__name__,
@@ -629,7 +636,10 @@ async def detect_schema_keys(context: Any) -> dict[str, dict[str, list[str]]]:
             llm_available=llm_available,
             table_count=len(tables),
         )
-    _cache_set(cache_key, result, float(settings["cache_ttl"]), int(settings["cache_entries"]))
+    # 偶发降级只短窗缓存：一次超时/非法输出不得污染整个配置 TTL 窗口，
+    # 上游恢复后一分钟内自动重试模型；成功判断与配置性回退按配置 TTL 缓存。
+    cache_ttl = _DEGRADED_CACHE_TTL if degraded else float(settings["cache_ttl"])
+    _cache_set(cache_key, result, cache_ttl, int(settings["cache_entries"]))
     return copy.deepcopy(result)
 
 

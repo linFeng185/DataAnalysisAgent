@@ -251,13 +251,21 @@ class TestModelOutputValidation:
 class TestInvocationContract:
     """覆盖 30.1：模型调用契约（工厂、Prompt、token 上限、禁用工具）。"""
 
-    # 方法作用：键列判断走 client 工厂 + `schema.keys` Prompt，800 token 且调用期禁用知识工具。
+    # 方法作用：键列判断走 client 工厂 + `schema.keys` Prompt，按配置快照的输出上限调用且调用期禁用知识工具。
     # Args: self - 测试实例；monkeypatch - pytest 补丁工具。
     # Returns: 断言通过时无返回值。
     async def test_invocation_uses_factory_prompt_and_disables_tools(self, monkeypatch) -> None:
         from src.llm.knowledge_loop import get_knowledge_loop_config
 
         _patch_llm_availability(monkeypatch, available=True)
+        # 配置快照固定：断言与快照绑定，不受控制台热改（如 max_tokens 调整）影响。
+        monkeypatch.setattr(
+            schema_keys, "_schema_key_settings",
+            lambda: {
+                "enabled": True, "max_tokens": 800, "timeout": 3.0,
+                "cache_ttl": 300.0, "cache_entries": 128,
+            },
+        )
         created: dict = {}
         captured: dict = {}
 
@@ -338,12 +346,17 @@ class TestHintsCache:
         await schema_keys.detect_schema_keys(_context(user_id=7))
         assert invoke.await_count == 8
 
-    # 方法作用：缓存过期后重新判断；容量上限触发淘汰。
+    # 方法作用：成功判断的缓存按配置 TTL 过期后重新判断；容量上限触发淘汰。
     # Args: self - 测试实例；monkeypatch - pytest 补丁工具。
     # Returns: 断言通过时无返回值。
     async def test_cache_ttl_and_capacity(self, monkeypatch) -> None:
         _patch_llm_availability(monkeypatch, available=True)
-        invoke = AsyncMock(side_effect=RuntimeError("fallback"))
+        # 成功路径测 TTL/容量机制：模型给出合法输出，缓存应按配置 TTL 存活。
+        invoke = AsyncMock(
+            return_value=SchemaKeyDetectionOutput(tables=[
+                SchemaKeyTable(table="t_workshop", key_columns=["id", "workshop_code"]),
+            ]),
+        )
         monkeypatch.setattr(schema_keys, "_invoke_key_model", invoke)
         clock = {"now": 1000.0}
         monkeypatch.setattr(schema_keys, "_monotonic", lambda: clock["now"])
@@ -368,6 +381,61 @@ class TestHintsCache:
         clock["now"] += 11.0
         await schema_keys.detect_schema_keys(_context(user_id=7))
         assert invoke.await_count == 4
+
+    # 方法作用：模型失败（异常/超时）的降级结果只按短窗 TTL 缓存，过期后自动重试模型。
+    # Args: self - 测试实例；monkeypatch - pytest 补丁工具。
+    # Returns: 断言通过时无返回值。
+    async def test_degraded_result_cached_with_short_ttl(self, monkeypatch) -> None:
+        _patch_llm_availability(monkeypatch, available=True)
+        invoke = AsyncMock(side_effect=RuntimeError("upstream busy"))
+        monkeypatch.setattr(schema_keys, "_invoke_key_model", invoke)
+        clock = {"now": 1000.0}
+        monkeypatch.setattr(schema_keys, "_monotonic", lambda: clock["now"])
+        # 配置 TTL 远大于短窗，用于证明降级不走配置 TTL。
+        monkeypatch.setattr(
+            schema_keys, "_schema_key_settings",
+            lambda: {
+                "enabled": True, "max_tokens": 800, "timeout": 3.0,
+                "cache_ttl": 300.0, "cache_entries": 128,
+            },
+        )
+
+        first = await schema_keys.detect_schema_keys(_context(user_id=7))
+        second = await schema_keys.detect_schema_keys(_context(user_id=7))
+        # 短窗内复用降级结果，不重复撞慢模型。
+        assert invoke.await_count == 1
+        assert "workshop_code" in first["t_workshop"]["key_columns"]
+        assert "workshop_code" in second["t_workshop"]["key_columns"]
+
+        # 短窗过期后必须重试模型（而不是继续复用降级结果到配置 TTL）。
+        clock["now"] += schema_keys._DEGRADED_CACHE_TTL + 1.0
+        await schema_keys.detect_schema_keys(_context(user_id=7))
+        assert invoke.await_count == 2
+
+    # 方法作用：模型输出非法（全空）同样按偶发降级处理，走短窗缓存。
+    # Args: self - 测试实例；monkeypatch - pytest 补丁工具。
+    # Returns: 断言通过时无返回值。
+    async def test_invalid_output_cached_with_short_ttl(self, monkeypatch) -> None:
+        _patch_llm_availability(monkeypatch, available=True)
+        invoke = AsyncMock(return_value=SchemaKeyDetectionOutput(tables=[]))
+        monkeypatch.setattr(schema_keys, "_invoke_key_model", invoke)
+        clock = {"now": 1000.0}
+        monkeypatch.setattr(schema_keys, "_monotonic", lambda: clock["now"])
+        monkeypatch.setattr(
+            schema_keys, "_schema_key_settings",
+            lambda: {
+                "enabled": True, "max_tokens": 800, "timeout": 3.0,
+                "cache_ttl": 300.0, "cache_entries": 128,
+            },
+        )
+
+        await schema_keys.detect_schema_keys(_context(user_id=7))
+        await schema_keys.detect_schema_keys(_context(user_id=7))
+        assert invoke.await_count == 1
+
+        clock["now"] += schema_keys._DEGRADED_CACHE_TTL + 1.0
+        await schema_keys.detect_schema_keys(_context(user_id=7))
+        assert invoke.await_count == 2
 
 
 class TestApplyKeyHints:

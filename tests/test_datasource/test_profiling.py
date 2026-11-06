@@ -501,6 +501,34 @@ class TestProfilingCollection:
         assert "唯一性未知" in sample_text
         assert "不得当作全表唯一" in sample_text
 
+    # 方法作用：画像渲染必须给出每列的 TOP 取值列表：唯一列渲染具体值，重复列渲染多值。
+    # Args: monkeypatch - pytest 补丁工具。
+    # Returns: 无返回值。
+    async def test_render_profile_includes_top_value_lists(self, monkeypatch) -> None:
+        """取值列表是"实体名精确匹配"的取值来源，缺失会让模型只能凭空猜测。"""
+        # Arrange：t_factory.factory_name 为唯一列，t_workshop.workshop_name 为重复列。
+        datasource, engine = await _sample_db()
+        _patch_registry(monkeypatch, datasource)
+        _patch_settings(monkeypatch, sql_profiling_sample_rows=100)
+        profiler = DataProfiler()
+        try:
+            snapshot = await profiler.profile(
+                _context(datasource, schema_fingerprint="top-values"),
+                {"t_factory": ["factory_name"], "t_workshop": ["workshop_name"]},
+            )
+        finally:
+            await engine.dispose()
+
+        # Act
+        text = render_profile(snapshot)
+
+        # Assert：唯一列（factory_name）渲染全部具体值。
+        assert "华东总厂" in text
+        assert "华北分厂" in text
+        # 重复列的 TOP 值列表三个值全部呈现。
+        for workshop_name in ("冲压车间", "焊接车间", "涂装车间"):
+            assert workshop_name in text
+
 
 class TestProfilingSecurity:
     """覆盖 29.1 的执行前授权复核、列白名单与行过滤。"""
@@ -1314,6 +1342,34 @@ class TestProfilingMasking:
             assert "13899991111" not in payload
         finally:
             await engine.dispose()
+
+    # 方法作用：渲染文本保留脱敏值的打码形态与"不可作为精确过滤原值"警示。
+    # Args: monkeypatch - pytest 补丁工具。
+    # Returns: 无返回值。
+    async def test_render_profile_keeps_masked_warning(self, monkeypatch) -> None:
+        """脱敏值在取值列表中打码展示，且明确不能直接用作过滤原值。"""
+        # Arrange
+        datasource, engine = await _masking_db()
+        _patch_registry(monkeypatch, datasource)
+        _patch_settings(monkeypatch, sql_profiling_sample_rows=100)
+        profiler = DataProfiler()
+        try:
+            snapshot = await profiler.profile(
+                _context(
+                    datasource, _masking_tables(), allowed_columns=["mobile", "full_name"],
+                ),
+                {"t_contact": ["mobile", "full_name"]},
+            )
+        finally:
+            await engine.dispose()
+
+        # Act
+        text = render_profile(snapshot)
+
+        # Assert：打码值出现在取值列表，警示与普通列原值同时保留。
+        assert "****" in text
+        assert "不可作为精确过滤原值" in text
+        assert "张三" in text
 
     # 方法作用：探查各原语输出在统计完成后按原列名脱敏，脱敏值不再声称精确匹配。
     # Args: monkeypatch - pytest 补丁工具。

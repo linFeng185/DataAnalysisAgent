@@ -356,6 +356,20 @@ def _fit_prompt_tables_budget(tables: list[dict], dialect: str, max_chars: int) 
     return selected
 
 
+# 方法作用：画像选表的稳定优先级键——行数估计有效时小表优先，估计缺失或非法排在其后。
+# Args: table - 表结构字典。
+# Returns: (未知标记, 行数估计) 排序键，未知标记 0 在前。
+def _profile_table_priority(table: dict) -> tuple[int, int]:
+    """中文问题的相关性排序可能整体失效（退化为原序）；小表可给出完整值域，优先占用画像名额。"""
+    try:
+        estimate = int(table.get("row_count_estimate") or 0)
+    except (TypeError, ValueError):
+        estimate = 0
+    if estimate <= 0:
+        return (1, 0)
+    return (0, estimate)
+
+
 # 方法作用：按键列判断结果与问题命中列选择单表画像候选列。
 # Args: table - 带 `_profile_key_columns` 的表结构；hints_entry - 该表的键列提示；query - 用户问题；cap - 每表列数上限。
 # Returns: 去重且不超过上限的授权列名列表。
@@ -564,10 +578,19 @@ async def _prepare_sql_intelligence(
     if settings["enabled"]:
         kept_names = {str(table.get("name", "") or "").strip() for table in pruned}
         columns_by_table: dict[str, list[str]] = {}
-        for table in hinted_tables:
+        # 画像名额有限（max_tables），选表按小表优先：行数 ≤ 采样上限的表可给出完整值域，
+        # 大表只能给样本结论——大表的具体信息留给 probe_data 探查工具按需获取。
+        ordered_tables = sorted(
+            (
+                table for table in hinted_tables
+                if str(table.get("name", "") or "").strip() in kept_names
+            ),
+            key=_profile_table_priority,
+        )
+        for table in ordered_tables:
+            if len(columns_by_table) >= settings["max_tables"]:
+                break
             table_name = str(table.get("name", "") or "").strip()
-            if table_name not in kept_names or len(columns_by_table) >= settings["max_tables"]:
-                continue
             columns = _profile_columns_for_table(
                 table,
                 (hints or {}).get(table_name, {}),

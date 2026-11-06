@@ -419,9 +419,9 @@ sql_profiling_total_seconds: 8.0
 # 用途：键列判断开关（失败/超时回退确定性规则）| 默认值：true | 生效范围：热生效
 schema_key_detection_enabled: true
 # 用途：键列判断输出 Token 上限 | 默认值：800 | 生效范围：热生效
-schema_key_detection_max_tokens: 800
+schema_key_detection_max_tokens: 3200
 # 用途：键列判断模型调用超时秒数 | 默认值：3.0 | 生效范围：热生效
-schema_key_detection_timeout_seconds: 3.0
+schema_key_detection_timeout_seconds: 300
 # 用途：探查工具每请求调用次数上限 | 默认值：3 | 生效范围：热生效
 sql_probe_max_calls: 3
 # 用途：单次探查查询超时秒数 | 默认值：3.0 | 生效范围：热生效

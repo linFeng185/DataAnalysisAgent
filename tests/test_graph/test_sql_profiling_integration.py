@@ -56,8 +56,8 @@ def _wide_table(column_count: int = 40, key_column: str = "workshop_code", key_a
 # 方法作用：构造含键列/展示名/外键的最小表。
 # Args: name - 表名。
 # Returns: 表结构字典。
-def _small_table(name: str = "t_workshop") -> dict:
-    return {
+def _small_table(name: str = "t_workshop", row_count_estimate: int | None = None) -> dict:
+    table = {
         "name": name,
         "description": "",
         "columns": [
@@ -68,6 +68,9 @@ def _small_table(name: str = "t_workshop") -> dict:
         ],
         "relations": [{"relation_type": "many_to_one", "target_table": "t_factory", "join_key": "factory_id"}],
     }
+    if row_count_estimate is not None:
+        table["row_count_estimate"] = row_count_estimate
+    return table
 
 
 # 方法作用：构造节点状态（扁平兼容形态，由 read_contexts 归一）。
@@ -313,6 +316,38 @@ class TestIntelligenceEnabled:
 
         assert calls["columns_by_table"] is not None
         assert len(calls["columns_by_table"]) <= 6
+
+    # 方法作用：画像名额优先分配给行数估计更小的表，估计缺失的表排在其后。
+    # Args: self - 测试实例；monkeypatch - pytest 补丁工具。
+    # Returns: 断言通过时无返回值。
+    async def test_profile_prefers_small_tables(self, monkeypatch) -> None:
+        """中文问题下相关性排序会退化为原序；小表优先保证"完整值域"的表进入画像。"""
+        import src.llm.schema_keys as schema_keys_module
+
+        schema_keys_module.clear_schema_key_cache()
+        monkeypatch.setattr(schema_keys_module, "_is_task_llm_available", lambda task: False)
+        api, calls = _fake_profiling_api()
+        monkeypatch.setattr(generate_module, "_load_profiling_api", lambda: api)
+        monkeypatch.setattr(generate_module, "_data_probe_context_scope", lambda context: nullcontext())
+        monkeypatch.setattr(generate_module, "is_llm_available", lambda: True)
+        monkeypatch.setattr(generate_module, "_llm_generate", _llm_recorder({}))
+        tables = [
+            _small_table(f"t_big_{index}", row_count_estimate=100_000 + index)
+            for index in range(7)
+        ]
+        tables.append(_small_table("t_factory", row_count_estimate=5))
+        tables.append(_small_table("t_unknown"))  # 无行数估计：排在已知估计之后
+        state = _state(tables)
+
+        with use_identity_context(SimpleNamespace(tenant_id=1, user_id=7, role="analyst")):
+            await generate_module.generate_sql_node(state, _MARKER_CONFIG)
+
+        selected = calls["columns_by_table"]
+        # 5 行的小表必须入选；7 张十万行大表与 1 张无估计表都排在它后面。
+        assert "t_factory" in selected
+        assert len(selected) == 6
+        # 无估计的表不因排序提前挤掉小表。
+        assert "t_unknown" not in selected
 
     # 方法作用：画像失败时降级为无画像继续生成，不抛错。
     # Args: self - 测试实例；monkeypatch - pytest 补丁工具。

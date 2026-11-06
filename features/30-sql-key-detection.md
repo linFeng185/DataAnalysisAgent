@@ -72,13 +72,45 @@
   四文件组 88 passed；外部 SQL 验收五文件（含 `test_sql_master_switch_acceptance.py`）
   与上一轮同命令复跑 14 passed。
 
+## 降级缓存窗口修复（2026-10-15 生产复现）
+
+- **根因**（服务端日志实证，10.15.8.79 聊天请求 `sess_179203111426` 同类场景）：DeepSeek
+  上游繁忙期 `schema.keys` 调用在默认 3 秒超时触发 `TimeoutError` 降级确定性规则，降级结果
+  随即按配置 TTL（默认 300s）写入进程内缓存——一次偶发超时把"不含业务分类列（region 等）
+  候选"的 hints 污染后续整个 TTL 窗口；同环境实测"16 表结构化输出需 1764 token / 8.6 秒"，
+  默认 3 秒超时与 800 token 上限对该规模双重不足（该两项参数已由控制台调高，不属代码改动范围）。
+- **修复**：`src/llm/schema_keys.py` 新增 `_DEGRADED_CACHE_TTL = 60.0`；仅"模型成功产出有效
+  提示"与"配置性回退（禁用/无模型可用）"按配置 TTL 缓存，偶发降级（异常/超时/输出非法）改按
+  60 秒短窗缓存——同一故障期内不重复撞慢模型，上游恢复后一分钟内自动重试模型；取消路径照旧
+  向上传播、不写缓存，成功与配置性回退行为不变。
+- **测试**：`TestHintsCache` 的 `test_cache_ttl_and_capacity` 改用成功路径验证 TTL/容量语义，
+  新增 `test_degraded_result_cached_with_short_ttl`、`test_invalid_output_cached_with_short_ttl`；
+  `test_invocation_uses_factory_prompt_and_disables_tools` 补配置快照隔离（断言不再受控制台
+  热改 max_tokens 影响）。回归：`tests/test_llm/` + 画像集成 + 生成 SQL 三文件 + `test_config.py`
+  共 **261 passed**。
+
+## 画像选表小表优先修复（2026-10-15 生产复现）
+
+- **根因**（服务端日志实证）：画像名额（`sql_profiling_max_tables`）按"选中表顺序"取前 N，
+  而表序来自 `select_prompt_tables` 的问题相关性排序——中文问题被 `_schema_match_tokens`
+  按连续汉字串整体切分（"华东制造基地的各车间今年的年产量是多少"为单一 token），与所有表的
+  词表交集为 0，16 张表全部 0 分并列后退化为数据库原序；画像只取到前 6 张无关表
+  （t_customer/t_employee/t_equipment 系列），t_factory 排第 7 位、t_workshop 排第 16 位
+  从未被画像——"华东制造基地"（factory_name 精确值）因此不可见。
+- **修复**：`_prepare_sql_intelligence` 画像选表新增 `_profile_table_priority` 稳定排序：
+  行数估计有效时小表优先（行数 ≤ 采样上限的表可给出完整值域结论），估计缺失/非法排在其后；
+  大表信息由 probe_data 探查工具按需获取。中文分词层面的根因（相关性排序失效）
+  单独立项，不在本次改动范围。
+- **测试**：`TestIntelligenceEnabled.test_profile_prefers_small_tables`（5 行表必入选、
+  无估计表不挤占名额）；`_small_table` 辅助支持 `row_count_estimate`。
+
 ## 测试
 
-- `tests/test_llm/test_schema_keys.py`（新增，20 用例）：确定性回退、模型失败/超时/取消、
-  非法输出与伪造表拒绝、调用契约（工厂/Prompt/800 token/工具禁用复原）、
-  缓存身份与权限隔离/TTL/容量、`apply_key_hints` 复制与过滤、结构输入不含样例与问题、
-  授权过滤先于模型与回退（真实 `ProfilingContext`/`TableSchema`）、大小写变体与歧义名称拒绝、
-  权限/结构指纹大小写隔离缓存。
+- `tests/test_llm/test_schema_keys.py`（新增，现 22 用例）：确定性回退、模型失败/超时/取消、
+  非法输出与伪造表拒绝、调用契约（工厂/Prompt/配置快照 token 上限/工具禁用复原）、
+  缓存身份与权限隔离/TTL/容量、偶发降级短窗缓存（异常与非法输出）、`apply_key_hints` 复制与过滤、
+  结构输入不含样例与问题、授权过滤先于模型与回退（真实 `ProfilingContext`/`TableSchema`）、
+  大小写变体与歧义名称拒绝、权限/结构指纹大小写隔离缓存。
 - `tests/test_graph/test_sql_profiling_integration.py`（新增，最终验收后 28 用例）：
   >32 列键列保护（含无提示被裁剪的反证）、画像与键列进入 Prompt、探针作用域复原、
   当前数据源权限（多源不混用）、最多 6 表画像、画像失败/模块未就绪降级、取消透传、

@@ -68,7 +68,8 @@ generate_sql（prompt 注入画像段与键/展示配对提示；工具循环新
 - 查询未触及样本上限时，统计范围为 `complete`（本次可见数据）；触及上限时为 `sample`，不是随机抽样，也不保证代表总体。估算行数仅作提示；0/负数/缺失都视为未知，不得触发全表扫描。
 - **唯一性修正**：单组且频次等于行数表示常量列，不是唯一列。只有完整可见数据非空、无 NULL、`distinct_count == row_count` 才能标记 `unique`；发现重复可以标记 `duplicate`；样本中未见重复只能标记 `unknown`，不得提升为全表唯一。空表/全 NULL 不标唯一。
 - 完整与样本统计均携带 `scope`、`sampled_rows`、`null_count`；TOP 8 的长度不等于 distinct_count。NULL 不当作实体候选，值文本有长度上限，原始样本不写日志或历史。
-- 受 `sql_profiling_max_tables`、每表列数、每次请求查询数、样本行数、总耗时和单次超时共同限制。`sql_profiling_full_scan_row_limit` 只作为取样行数的额外硬上限，不再授权无界扫描。
+- `render_profile` 渲染每列的 TOP 取值列表（最多 8 值、含频次；唯一列同样渲染具体值，超出时注明"共 N 个值，仅列 TOP K"）——取值列表是规则 2"实体名过滤优先使用画像中的精确值"的取值来源；被脱敏的值按列警示"不可作为精确过滤原值"。
+- 受 `sql_profiling_max_tables`、每表列数、每次请求查询数、样本行数、总耗时和单次超时共同限制。`sql_profiling_full_scan_row_limit` 只作为取样行数的额外硬上限，不再授权无界扫描。名额内选表按小表优先（行数估计升序，估计缺失排后）：行数 ≤ 采样上限的表可给出完整值域结论，大表的具体信息由探查工具按需获取。
 - MySQL、ClickHouse、PostgreSQL 必测；SQLite 用于真实本地验收。Oracle/MSSQL 使用 sqlglot 对应方言渲染受限查询，无法安全执行时明确降级。
 - **产出**（以下仅为完整可见数据的示意，不保证每个请求均取得完整统计）：
 

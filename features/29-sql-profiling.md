@@ -57,6 +57,18 @@
   `test_datasource/test_profiling.py`、`test_graph/test_sql_profiling_integration.py`
   共 88 passed；外部 SQL 验收五文件 14 passed。
 
+## 画像渲染取值列表修复（2026-10-15 生产复现）
+
+- **根因**（服务端日志 + 业务数据实证）：`render_profile` 每列只渲染"不同值个数 + 最高频 1 个示例值"
+  （`top_values` 的 TOP 8 已采集但仅取第 1 项），且唯一列不渲染任何具体值——"华东制造基地"
+  恰是 t_factory.factory_name 的唯一值之一，画像文本中完全不可见，模型无从做实体名精确匹配。
+- **修复**：`src/datasource/profiling.py` 的 `_column_scope_text` 所有分支追加 TOP 取值列表
+  （`_top_values_text`：最多 8 值、含频次、超长值渲染级截断 `RENDER_VALUE_MAX_CHARS=40`、
+  超出时注明"共 N 个值，仅列 TOP K"）；`top_values` 项新增逐值 `masked` 标记，
+  任一值被脱敏时列尾追加"（已脱敏展示，不可作为精确过滤原值）"警示（原列级逻辑保留）。
+- **测试**：`TestProfilingCollection.test_render_profile_includes_top_value_lists`（唯一列渲染全部值、
+  重复列渲染 TOP 列表）、`TestProfilingMasking.test_render_profile_keeps_masked_warning`（打码值与警示同现）。
+
 ## 测试
 
 - `tests/test_datasource/test_profiling.py`（新增，最终验收后 42 用例）：契约拒绝未知字段/身份注入、真实 SQLite 完整/样本/
