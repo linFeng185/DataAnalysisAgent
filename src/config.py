@@ -311,7 +311,9 @@ class Settings(BaseSettings):
     datasource_cache_dir: str = "./data/cache/datasource"
     datasource_cache_ttl_seconds: int = 7 * 24 * 60 * 60
     datasource_cache_redis_prefix: str = "data-agent:datasource-cache"
-    schema_cache_refresh_enabled: bool = True
+    # 表结构定时同步默认关闭（2026-11-19 用户要求）：开启后后台每个周期全量同步所有数据源的表结构，
+    # 数据源连不上时每轮都报错并占用资源。日常在数据源页手动点「同步表结构」；确需定时同步再显式设为 true。
+    schema_cache_refresh_enabled: bool = False
     schema_cache_refresh_interval_seconds: int = 60 * 60
     # 每个 Worker 同时运行的表结构同步任务数上限；超出后自动排队等待，不再直接报错。
     # 以 max_ 开头，因此支持 /admin/runtime-settings 热改（LIVE_FIELDS 白名单前缀匹配）。

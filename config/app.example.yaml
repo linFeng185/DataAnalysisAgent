@@ -81,9 +81,9 @@ datasource_cache_dir: ./data/cache/datasource
 datasource_cache_ttl_seconds: 604800
 # 用途：redis 后端 key 前缀，用于多环境共用实例时隔离 | 默认值：data-agent:datasource-cache | 生效范围：需重启
 datasource_cache_redis_prefix: data-agent:datasource-cache
-# 用途：是否定时刷新数据源 Schema 缓存 | 默认值：true | 生效范围：需重启
-schema_cache_refresh_enabled: true
-# 用途：Schema 缓存刷新间隔秒数 | 默认值：3600 | 生效范围：需重启
+# 用途：是否定时全量同步所有数据源的表结构；关闭时只在数据源页手动点「同步表结构」才同步 | 默认值：false | 生效范围：需重启
+schema_cache_refresh_enabled: false
+# 用途：表结构定时同步的间隔秒数，仅在上一项为 true 时有效 | 默认值：3600 | 生效范围：需重启
 schema_cache_refresh_interval_seconds: 3600
 # 用途：每个 Worker 同时运行的表结构同步任务数上限，超出后自动排队等待 | 默认值：3（允许 1-100）| 生效范围：热生效
 max_schema_sync_concurrent: 3

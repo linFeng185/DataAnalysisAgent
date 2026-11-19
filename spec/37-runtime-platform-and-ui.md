@@ -29,6 +29,11 @@
 - 新增启动、状态和终止 API；数据库记录 running/cancelling/succeeded/cancelled/failed。事务级租户/数据源互斥、心跳及 Worker 所有权防重复执行；旧 /schema/refresh 路径兼容同步完成响应。
 - 终止请求先标记 cancelling，由拥有任务的 Worker 取消任务，完成清理后才显示 cancelled；不得在取消请求发出时立即释放互斥。
 - 已完成的表结构缓存保持可用。取消只针对当前同步任务，不关闭其他请求共享的数据库连接池。
+- 定时同步默认关闭（2026-11-19 用户要求，features 6.4.6）：
+  - 原行为：后端启动后 `CacheRefreshService` 每 `schema_cache_refresh_interval_seconds`（默认 3600 秒）对所有租户的所有数据源各发起一次完整的表结构同步。数据源连不上时每轮都记连接失败、探针失败、同步失败，白占连接与编码资源。
+  - 现行为：`schema_cache_refresh_enabled` 默认 false，启动时不创建该服务、不起后台任务。表结构只在数据源页点「同步表结构」（或调用同步 API）时同步。
+  - 不变：手动同步的启动、排队（`max_schema_sync_concurrent`）、终止与状态；已发布快照跨 Worker 的读取。
+  - 恢复定时同步：环境变量 `SCHEMA_CACHE_REFRESH_ENABLED=true` 或 `config/app.yaml` 的 `schema_cache_refresh_enabled: true`，重启生效。
 
 ## 2026-09-07 数据源管理补充契约
 
